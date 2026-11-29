@@ -619,7 +619,162 @@
   user-select: none;
   background-color: #f1f5f9;
 }
+/* === Colorful Scholar-12 Study Notes Theme === */
+.prose-custom .doc-h2,
+.prose-custom h1,
+.prose-custom h2 {
+  background: linear-gradient(90deg, #1a237e, #283593);
+  color: #ffffff !important;
+  padding: 0.75rem 1rem;
+  border-radius: 0.75rem;
+  font-weight: 800;
+  margin-top: 1.5rem;
+  margin-bottom: 0.75rem;
+  scroll-margin-top: 1rem;
+}
 
+.prose-custom .doc-h3,
+.prose-custom h3 {
+  background: #ffecb3;
+  color: #4a148c !important;
+  border-left: 6px solid #ff6f00;
+  padding: 0.6rem 0.85rem;
+  border-radius: 0 0.65rem 0.65rem 0;
+  font-weight: 700;
+  margin-top: 1.25rem;
+  margin-bottom: 0.6rem;
+  scroll-margin-top: 1rem;
+}
+.dark .prose-custom .doc-h3,
+.dark .prose-custom h3 {
+  background: #422006;
+  color: #fde68a !important;
+  border-left-color: #f59e0b;
+}
+
+.prose-custom .doc-h4,
+.prose-custom h4 {
+  background: #e0f7fa;
+  color: #00695c !important;
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.5rem;
+  font-weight: 700;
+  margin-top: 1rem;
+  scroll-margin-top: 1rem;
+}
+.dark .prose-custom .doc-h4,
+.dark .prose-custom h4 {
+  background: #042f2e;
+  color: #5eead4 !important;
+}
+
+/* Callouts (🔑, 💡, ⚠) */
+.prose-custom .callout,
+.prose-custom .doc-callout {
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
+  margin: 0.9rem 0;
+  font-weight: 600;
+}
+.prose-custom .callout.key,
+.prose-custom .doc-callout.key {
+  background: #fff176;
+  color: #4a148c;
+  border: 2px solid #f9a825;
+}
+.dark .prose-custom .callout.key,
+.dark .prose-custom .doc-callout.key {
+  background: #422006;
+  color: #fef08a;
+}
+.prose-custom .callout.tip,
+.prose-custom .doc-callout.tip {
+  background: #c8e6c9;
+  color: #1b5e20;
+  border: 2px solid #2e7d32;
+}
+.dark .prose-custom .callout.tip,
+.dark .prose-custom .doc-callout.tip {
+  background: #052e16;
+  color: #bbf7d0;
+}
+.prose-custom .callout.warn,
+.prose-custom .doc-callout.warn {
+  background: #ffccbc;
+  color: #bf360c;
+  border: 2px solid #d84315;
+}
+.dark .prose-custom .callout.warn,
+.dark .prose-custom .doc-callout.warn {
+  background: #450a0a;
+  color: #fecaca;
+}
+
+/* Question Cards */
+.prose-custom .qcard,
+.prose-custom .doc-qcard {
+  border: 2px solid #ff6f00;
+  border-radius: 0.85rem;
+  overflow: hidden;
+  margin: 1rem 0;
+  scroll-margin-top: 1rem;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+.prose-custom .qhead,
+.prose-custom .doc-qhead {
+  background: #ff6f00;
+  color: #ffffff;
+  font-weight: 800;
+  padding: 0.6rem 0.9rem;
+}
+.prose-custom .qbody,
+.prose-custom .doc-qbody {
+  background: #fffde7;
+  color: #1e293b;
+  padding: 0.65rem 0.9rem;
+}
+.dark .prose-custom .qbody,
+.dark .prose-custom .doc-qbody {
+  background: #1e293b;
+  color: #f1f5f9;
+}
+
+/* Colorful Tables */
+.prose-custom .doc-tablewrap {
+  overflow-x: auto;
+  margin: 1rem 0;
+  border-radius: 0.75rem;
+}
+.prose-custom table.doc-tbl {
+  width: 100%;
+  min-width: 500px;
+  border-collapse: collapse;
+}
+.prose-custom table.doc-tbl th,
+.prose-custom table.doc-tbl td {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #cbd5e1;
+  vertical-align: top;
+}
+.prose-custom table.tbl th,
+.prose-custom table.doc-tbl th {
+  color: #ffffff !important;
+  background: #6a1b9a;
+}
+.prose-custom table.tbl.diff th,
+.prose-custom table.doc-tbl.diff th {
+  background: #c62828;
+}
+.prose-custom table.tbl.qtable th,
+.prose-custom table.doc-tbl.qtable th {
+  background: #1565c0;
+}
+.prose-custom table.doc-tbl tr:nth-child(odd) td {
+  background: #f8fafc;
+}
+.dark .prose-custom table.doc-tbl tr:nth-child(odd) td {
+  background: #0f172a;
+}
 .dark .quiz-mode-active .docx-answer-cell:not(.quiz-revealed) {
   background-color: #1e293b;
 }
