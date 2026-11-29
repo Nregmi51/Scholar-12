@@ -1,16 +1,17 @@
 import mammoth from 'mammoth';
-import { StudyDocument } from '../types/study';
-import { detectSubject } from '../utils/subjects';
+import { GitHubRepoConfig, StudyDocument } from '../types/study';
+import { inferSubjectFromPath } from '../utils/subjects';
 
-export interface ParsedGitHubRepo {
+export interface ParsedGitHubInput {
   owner: string;
   repo: string;
-  subPath: string;
+  branch?: string;
+  path: string;
 }
 
 const ALLOWED_EXTS = ['.md', '.markdown', '.txt', '.html', '.htm', '.docx'];
 
-export function parseGitHubUrl(input: string): ParsedGitHubRepo | null {
+export function parseGitHubInput(input: string): ParsedGitHubInput | null {
   const cleaned = input.trim().replace(/\/+$/, '');
   if (!cleaned) return null;
 
@@ -19,7 +20,7 @@ export function parseGitHubUrl(input: string): ParsedGitHubRepo | null {
     return {
       owner: shortMatch[1],
       repo: shortMatch[2],
-      subPath: shortMatch[3] || '',
+      path: shortMatch[3] || '',
     };
   }
 
@@ -31,13 +32,17 @@ export function parseGitHubUrl(input: string): ParsedGitHubRepo | null {
 
     const owner = parts[0];
     const repo = parts[1].replace(/\.git$/, '');
-    let subPath = '';
-    if (parts.length > 4 && (parts[2] === 'tree' || parts[2] === 'blob')) {
-      subPath = parts.slice(4).join('/');
+    let branch: string | undefined;
+    let path = '';
+
+    if (parts.length >= 4 && (parts[2] === 'tree' || parts[2] === 'blob')) {
+      branch = parts[3];
+      path = parts.slice(4).join('/');
     } else if (parts.length > 2) {
-      subPath = parts.slice(2).join('/');
+      path = parts.slice(2).join('/');
     }
-    return { owner, repo, subPath };
+
+    return { owner, repo, branch, path };
   } catch {
     return null;
   }
@@ -80,7 +85,6 @@ function decodeQuotedPrintableUtf8(str: string): string {
 function extractBodyFromHtmlOrMht(raw: string): string {
   let content = raw;
 
-  // Handle MHT / MIME wrapper (used by html-docx-js / Word afchunk.mht)
   if (/Content-Type:\s*text\/html/i.test(raw)) {
     const htmlPartMatch = raw.match(
       /Content-Type:\s*text\/html[\s\S]*?(?:\r?\n\r?\n)([\s\S]*?)(?:\r?\n--[A-Za-z0-9=_.-]+|$)/i
@@ -109,7 +113,11 @@ function extractBodyFromHtmlOrMht(raw: string): string {
   }
 
   const bodyMatch = content.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-  return (bodyMatch ? bodyMatch[1] : content).trim();
+  const body = bodyMatch ? bodyMatch[1] : content;
+  return body
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .trim();
 }
 
 async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
@@ -121,15 +129,12 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(ab);
 }
 
-async function extractZipTextEntries(
-  buffer: ArrayBuffer
-): Promise<Record<string, string>> {
+async function extractZipTextEntries(buffer: ArrayBuffer): Promise<Record<string, string>> {
   const view = new DataView(buffer);
   const bytes = new Uint8Array(buffer);
   const decoder = new TextDecoder('utf-8');
   const entries: Record<string, string> = {};
 
-  // Locate End of Central Directory (PK\x05\x06)
   let eocdOffset = -1;
   const minOffset = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= minOffset; i--) {
@@ -190,7 +195,6 @@ async function extractDocxFallbackHtml(
 ): Promise<string> {
   const bytes = new Uint8Array(arrayBuffer);
 
-  // 1. If the file isn't a ZIP (e.g. HTML saved directly with .docx extension)
   if (bytes.length >= 2 && !(bytes[0] === 0x50 && bytes[1] === 0x4b)) {
     const rawText = new TextDecoder('utf-8').decode(bytes);
     if (/<[a-z][\s\S]*>/i.test(rawText)) {
@@ -202,7 +206,6 @@ async function extractDocxFallbackHtml(
       .join('');
   }
 
-  // 2. Inspect ZIP entries for altChunk HTML/MHT or document.xml text
   try {
     const entries = await extractZipTextEntries(arrayBuffer);
     const htmlKey = Object.keys(entries).find((k) =>
@@ -230,7 +233,7 @@ async function extractDocxFallbackHtml(
       }
     }
   } catch {
-    // Fall through to diagnostic below
+    // Fall through to diagnostic message
   }
 
   const warn = mammothMessages.map((m) => m.message).join('; ');
@@ -244,48 +247,90 @@ interface GitHubContentItem {
   download_url: string | null;
 }
 
-export async function fetchRepoDocuments(
+async function collectFilesFromContents(
   owner: string,
   repo: string,
-  subPath = '',
-  token?: string
-): Promise<StudyDocument[]> {
-  const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${subPath}`;
-  const headers: HeadersInit = {
+  subPath: string,
+  branch: string | undefined,
+  headers: Record<string, string>
+): Promise<GitHubContentItem[]> {
+  const refQuery = branch ? `?ref=${encodeURIComponent(branch)}` : '';
+  const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${subPath}${refQuery}`;
+  const res = await fetch(apiUrl, { headers });
+  if (!res.ok) {
+    throw new Error(`GitHub API error (${res.status}): Could not fetch ${owner}/${repo}`);
+  }
+
+  const payload = await res.json();
+  const items: GitHubContentItem[] = Array.isArray(payload) ? payload : [payload];
+  const files: GitHubContentItem[] = [];
+
+  for (const item of items) {
+    if (item.type === 'dir') {
+      const nested = await collectFilesFromContents(owner, repo, item.path, branch, headers);
+      files.push(...nested);
+    } else if (item.type === 'file' && item.download_url) {
+      const extMatch = item.name.toLowerCase().match(/\.[^.]+$/);
+      if (extMatch && ALLOWED_EXTS.includes(extMatch[0])) {
+        files.push(item);
+      }
+    }
+  }
+  return files;
+}
+
+export async function syncGitHubRepository(
+  repoInput: string,
+  token?: string,
+  onProgress?: (status: string) => void
+): Promise<{ docs: StudyDocument[]; repoConfig: GitHubRepoConfig }> {
+  const parsed = parseGitHubInput(repoInput);
+  if (!parsed) {
+    throw new Error('Invalid GitHub repository URL. Example: https://github.com/Nregmi51/Soc-Docx-12');
+  }
+
+  const { owner, repo, path } = parsed;
+  let branch = parsed.branch;
+
+  const headers: Record<string, string> = {
     Accept: 'application/vnd.github.v3+json',
   };
   if (token?.trim()) {
     headers['Authorization'] = `Bearer ${token.trim()}`;
   }
 
-  const res = await fetch(apiUrl, { headers });
-  if (!res.ok) {
-    throw new Error(`GitHub API error (${res.status}): Could not fetch ${owner}/${repo}`);
+  onProgress?.(`Connecting to ${owner}/${repo}...`);
+
+  if (!branch) {
+    try {
+      const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers });
+      if (repoRes.ok) {
+        const repoMeta = (await repoRes.json()) as { default_branch?: string };
+        branch = repoMeta.default_branch || 'main';
+      }
+    } catch {
+      branch = 'main';
+    }
   }
 
-  const items: GitHubContentItem[] = await res.json();
+  onProgress?.('Listing study files...');
+  const files = await collectFilesFromContents(owner, repo, path, branch, headers);
   const docs: StudyDocument[] = [];
 
-  for (const item of items) {
-    if (item.type === 'dir') {
-      const nested = await fetchRepoDocuments(owner, repo, item.path, token);
-      docs.push(...nested);
-      continue;
-    }
+  const rawHeaders: Record<string, string> = {};
+  if (token?.trim()) {
+    rawHeaders['Authorization'] = `Bearer ${token.trim()}`;
+  }
 
-    if (item.type !== 'file' || !item.download_url) continue;
-    const extMatch = item.name.toLowerCase().match(/\.[^.]+$/);
-    const ext = extMatch ? extMatch[0] : '';
-    if (!ALLOWED_EXTS.includes(ext)) continue;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (!file.download_url) continue;
 
-    const rawHeaders: HeadersInit = {};
-    if (token?.trim()) {
-      rawHeaders['Authorization'] = `Bearer ${token.trim()}`;
-    }
-
-    const rawRes = await fetch(item.download_url, { headers: rawHeaders });
+    onProgress?.(`Downloading ${file.name} (${i + 1}/${files.length})...`);
+    const rawRes = await fetch(file.download_url, { headers: rawHeaders });
     if (!rawRes.ok) continue;
 
+    const ext = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] || '';
     let docContent = '';
     let format: StudyDocument['format'] = 'text';
 
@@ -306,17 +351,16 @@ export async function fetchRepoDocuments(
       else format = 'text';
     }
 
-    const folderName = item.path.includes('/') ? item.path.split('/').slice(-2, -1)[0] : repo;
-    const subject = detectSubject(folderName, item.name);
+    const subject = inferSubjectFromPath(`${repo}/${file.path}`);
 
     docs.push({
-      id: `gh-${owner}-${repo}-${item.path}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
-      title: formatDocTitle(item.name),
+      id: `gh-${owner}-${repo}-${file.path}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
+      title: formatDocTitle(file.name),
       subject,
       format,
       content: docContent,
       source: 'github',
-      repoPath: `${owner}/${repo}/${item.path}`,
+      repoPath: `${owner}/${repo}/${file.path}`,
       updatedAt: new Date().toISOString(),
       readTimeMinutes: estimateReadTime(docContent),
       progress: 0,
@@ -324,5 +368,40 @@ export async function fetchRepoDocuments(
     });
   }
 
-  return docs;
+  const repoConfig: GitHubRepoConfig = {
+    id: `${owner}/${repo}${path ? `/${path}` : ''}`,
+    owner,
+    repo,
+    branch: branch || 'main',
+    path,
+    lastSyncedAt: new Date().toISOString(),
+    autoSyncEnabled: true,
+    docCount: docs.length,
+  };
+
+  return { docs, repoConfig };
+}
+
+export async function registerPeriodicBackgroundSync(): Promise<boolean> {
+  try {
+    if (!('serviceWorker' in navigator)) return false;
+    const reg = await navigator.serviceWorker.ready;
+    const periodicSync = (
+      reg as unknown as {
+        periodicSync?: {
+          register: (tag: string, options: { minInterval: number }) => Promise<void>;
+        };
+      }
+    ).periodicSync;
+
+    if (periodicSync) {
+      await periodicSync.register('scholar12-github-sync', {
+        minInterval: 12 * 60 * 60 * 1000,
+      });
+      return true;
+    }
+  } catch {
+    // Periodic background sync not supported in this WebView/browser
+  }
+  return false;
 }
