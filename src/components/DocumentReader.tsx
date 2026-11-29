@@ -1,637 +1,554 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import {
   ArrowLeft,
-  ArrowRight,
   Bookmark,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Circle,
-  Download,
-  Eye,
-  EyeOff,
+  BookmarkCheck,
+  Clock,
   List,
-  Moon,
-  NotebookPen,
+  Search,
   Sun,
-  Type,
-  WifiOff,
+  Moon,
+  ChevronRight,
+  ChevronUp,
+  ChevronDown,
+  X,
 } from 'lucide-react';
-import { SyncProgressInfo } from '../services/githubSync';
-import { ModuleProgress, RepoConfig, StudyDocument } from '../types/study';
-import { prepareDocxHtmlWithOutline } from '../utils/docx';
-import { renderStudyMarkdown } from '../utils/markdown';
-import { formatBytes, formatRelativeTime, getUnitAccentTheme } from '../utils/subjects';
+import { StudyDocument, ThemeMode, FontFamily, FontSize } from '../types/study';
 
 interface DocumentReaderProps {
-  doc: StudyDocument | null;
-  repo?: RepoConfig;
-  progress?: ModuleProgress;
-  prevDoc: StudyDocument | null;
-  nextDoc: StudyDocument | null;
-  theme: 'light' | 'dark';
-  fontFamily: 'sans' | 'serif';
-  fontSize: 'sm' | 'base' | 'lg';
-  isOnline: boolean;
-  isSyncing?: boolean;
-  syncProgress?: SyncProgressInfo | null;
+  doc: StudyDocument;
+  theme: ThemeMode;
+  fontFamily: FontFamily;
+  fontSize: FontSize;
+  onBack: () => void;
+  onToggleBookmark: (id: string) => void;
   onToggleTheme: () => void;
-  onToggleFontFamily: () => void;
-  onCycleFontSize: () => void;
-  onToggleComplete: (doc: StudyDocument) => void;
-  onToggleBookmark: (doc: StudyDocument) => void;
-  onSaveNotes: (doc: StudyDocument, notes: string) => void;
-  onSelectDoc: (doc: StudyDocument) => void;
+  onUpdateProgress: (id: string, progress: number) => void;
+}
+
+interface TocItem {
+  id: string;
+  text: string;
+  level: number;
+  kind: 'lesson' | 'topic' | 'question';
+}
+
+const QUESTION_RE =
+  /^(★|◆|Q\.?\s*\d+|Question\s*\d+|प्रश्न\s*(नं\.?)?\s*[०-९\d]+|\([क-हa-z]\)\s)/i;
+
+const NUMBERED_QUESTION_RE = /^([०-९\d]+)\.\s+.+[?।]$/;
+const LESSON_BOLD_RE = /^(पाठ\s*[०-९\d]+|Unit[-\s]*\d+|एकाइ\s*[०-९\d]+|Lesson\s*\d+)/i;
+
+function isAllBoldParagraph(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== 'p') return false;
+  const full = (el.textContent || '').trim();
+  if (!full || full.length > 140) return false;
+  const strong = el.firstElementChild;
+  return (
+    el.children.length === 1 &&
+    strong !== null &&
+    strong.tagName.toLowerCase() === 'strong' &&
+    (strong.textContent || '').trim() === full
+  );
+}
+
+function enhanceDocumentHtml(cleanHtml: string): { html: string; toc: TocItem[] } {
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(`<div id="scholar-root">${cleanHtml}</div>`, 'text/html');
+  const root = parsed.getElementById('scholar-root');
+  if (!root) return { html: cleanHtml, toc: [] };
+
+  const toc: TocItem[] = [];
+  let counter = 0;
+  const nextId = (prefix: string) => `${prefix}-${++counter}`;
+
+  // 1. Index & style standard Word headings (h1-h6)
+  root.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((el) => {
+    const text = (el.textContent || '').trim();
+    if (!text) return;
+    const id = el.id || nextId('sec');
+    el.id = id;
+    const tagNum = Number(el.tagName.charAt(1));
+    const isLesson = tagNum <= 2 || LESSON_BOLD_RE.test(text);
+
+    if (tagNum <= 2) el.classList.add('doc-h2');
+    else if (tagNum === 3) el.classList.add('doc-h3');
+    else el.classList.add('doc-h4');
+
+    toc.push({ id, text, level: tagNum, kind: isLesson ? 'lesson' : 'topic' });
+  });
+
+  // 2. Process .docx paragraphs: bold headings, callouts (🔑/💡/⚠), and Question cards
+  const children = Array.from(root.children);
+  for (const el of children) {
+    if (el.tagName.toLowerCase() !== 'p') continue;
+    const text = (el.textContent || '').trim();
+    if (!text) continue;
+
+    if (text.startsWith('🔑')) {
+      el.classList.add('doc-callout', 'key');
+      continue;
+    }
+    if (text.startsWith('💡')) {
+      el.classList.add('doc-callout', 'tip');
+      continue;
+    }
+    if (text.startsWith('⚠')) {
+      el.classList.add('doc-callout', 'warn');
+      continue;
+    }
+
+    const isBold = isAllBoldParagraph(el);
+    const isQuestion =
+      QUESTION_RE.test(text) ||
+      (isBold && text.endsWith('?')) ||
+      NUMBERED_QUESTION_RE.test(text);
+
+    if (isQuestion) {
+      const qId = nextId('q');
+      const card = parsed.createElement('article');
+      card.className = 'doc-qcard';
+      card.id = qId;
+
+      const head = parsed.createElement('div');
+      head.className = 'doc-qhead';
+      head.textContent = text;
+
+      const body = parsed.createElement('div');
+      body.className = 'doc-qbody';
+
+      let next = el.nextElementSibling;
+      while (next) {
+        const nextTag = next.tagName.toLowerCase();
+        const nextText = (next.textContent || '').trim();
+        if (
+          ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'article'].includes(nextTag) ||
+          QUESTION_RE.test(nextText) ||
+          NUMBERED_QUESTION_RE.test(nextText) ||
+          isAllBoldParagraph(next) ||
+          /^[🔑💡⚠]/.test(nextText)
+        ) {
+          break;
+        }
+        const toMove = next;
+        next = next.nextElementSibling;
+        body.appendChild(toMove);
+      }
+
+      card.appendChild(head);
+      if (body.childNodes.length > 0) card.appendChild(body);
+      el.replaceWith(card);
+
+      toc.push({
+        id: qId,
+        text: text.length > 80 ? `${text.slice(0, 77)}...` : text,
+        level: 4,
+        kind: 'question',
+      });
+    } else if (isBold) {
+      const id = nextId('sec');
+      el.id = id;
+      const isLesson = LESSON_BOLD_RE.test(text);
+      el.classList.add(isLesson ? 'doc-h2' : 'doc-h3');
+      toc.push({
+        id,
+        text,
+        level: isLesson ? 2 : 3,
+        kind: isLesson ? 'lesson' : 'topic',
+      });
+    }
+  }
+
+  // 3. Convert first row of mammoth .docx tables into <th> headers & wrap for horizontal scroll
+  root.querySelectorAll('table').forEach((table) => {
+    const firstRow = table.querySelector('tr');
+    if (firstRow && !firstRow.querySelector('th')) {
+      firstRow.querySelectorAll('td').forEach((td) => {
+        const th = parsed.createElement('th');
+        th.innerHTML = td.innerHTML;
+        td.replaceWith(th);
+      });
+    }
+
+    const headerText = (firstRow?.textContent || '').trim();
+    table.classList.add('doc-tbl');
+    if (/भिन्नता|तुलना|समानता|आधार/i.test(headerText)) table.classList.add('diff');
+    else if (/प्रश्न|उत्तर|स्रोत|अङ्क/i.test(headerText)) table.classList.add('qtable');
+
+    const wrap = parsed.createElement('div');
+    wrap.className = 'doc-tablewrap';
+    table.replaceWith(wrap);
+    wrap.appendChild(table);
+  });
+
+  return { html: root.innerHTML, toc };
 }
 
 export const DocumentReader: React.FC<DocumentReaderProps> = ({
   doc,
-  repo,
-  progress,
-  prevDoc,
-  nextDoc,
   theme,
   fontFamily,
   fontSize,
-  isOnline,
-  isSyncing = false,
-  syncProgress = null,
-  onToggleTheme,
-  onToggleFontFamily,
-  onCycleFontSize,
-  onToggleComplete,
+  onBack,
   onToggleBookmark,
-  onSaveNotes,
-  onSelectDoc,
+  onToggleTheme,
+  onUpdateProgress,
 }) => {
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const [scrollPct, setScrollPct] = useState(0);
-  const [showTocMobile, setShowTocMobile] = useState(false);
-  const [notesOpen, setNotesOpen] = useState(false);
-  const [draftNotes, setDraftNotes] = useState('');
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
-  const [docxUrl, setDocxUrl] = useState<string | null>(null);
-  const [quizMode, setQuizMode] = useState(false);
-  const proseRef = useRef<HTMLDivElement>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showSearch, setShowSearch] = useState(false);
+  const [showJumpSheet, setShowJumpSheet] = useState(false);
+  const [jumpFilter, setJumpFilter] = useState<'all' | 'topic' | 'question'>('all');
+  const [qCursor, setQCursor] = useState(0);
+  const [scrollProgress, setScrollProgress] = useState(doc.progress || 0);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    setDraftNotes(progress?.notes || '');
-  }, [doc?.key, progress?.notes]);
-
-  useEffect(() => {
-    setScrollPct(0);
-    setShowTocMobile(false);
-    setQuizMode(false);
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop = 0;
+  const { html: renderedHtml, toc } = useMemo(() => {
+    let rawHtml = '';
+    if (doc.format === 'html' || doc.format === 'docx') {
+      rawHtml = doc.content;
+    } else if (doc.format === 'markdown') {
+      rawHtml = marked.parse(doc.content, { async: false }) as string;
+    } else {
+      rawHtml = doc.content
+        .split('\n\n')
+        .map((p) => `<p>${p.replace(/\n/g, '<br/>')}</p>`)
+        .join('');
     }
-  }, [doc?.key]);
 
-  useEffect(() => {
-    if (doc?.type === 'pdf' && doc.blobData) {
-      const url = URL.createObjectURL(doc.blobData);
-      setPdfUrl(url);
-      return () => URL.revokeObjectURL(url);
-    }
-    setPdfUrl(null);
+    const sanitized = DOMPurify.sanitize(rawHtml, {
+      ADD_ATTR: ['id', 'class'],
+    });
+    return enhanceDocumentHtml(sanitized);
   }, [doc]);
 
-  useEffect(() => {
-    if (doc?.type === 'docx' && doc.blobData) {
-      const url = URL.createObjectURL(doc.blobData);
-      setDocxUrl(url);
-      return () => URL.revokeObjectURL(url);
-    }
-    setDocxUrl(null);
-  }, [doc]);
+  const questionItems = useMemo(() => toc.filter((t) => t.kind === 'question'), [toc]);
 
-  const rendered = useMemo(() => {
-    if (!doc) return { html: '', headings: [], hasQuizAnswers: false };
-    if (doc.type === 'markdown' && doc.contentText) {
-      return { ...renderStudyMarkdown(doc.contentText, doc.path, repo), hasQuizAnswers: false };
-    }
-    if (doc.type === 'docx' && doc.contentText) {
-      return prepareDocxHtmlWithOutline(doc.contentText);
-    }
-    return { html: '', headings: [], hasQuizAnswers: false };
-  }, [doc, repo]);
+  const filteredToc = useMemo(() => {
+    return toc.filter((item) => {
+      if (jumpFilter === 'topic' && item.kind === 'question') return false;
+      if (jumpFilter === 'question' && item.kind !== 'question') return false;
+      if (searchQuery.trim() && !item.text.toLowerCase().includes(searchQuery.toLowerCase())) {
+        return false;
+      }
+      return true;
+    });
+  }, [toc, jumpFilter, searchQuery]);
 
-  const unitTheme = useMemo(
-    () => (doc ? getUnitAccentTheme(`${doc.subject} ${doc.title}`) : 'sky'),
-    [doc]
-  );
-
-  const handleProseClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!quizMode) return;
-    const target = (e.target as HTMLElement).closest('.docx-answer-cell');
-    if (target) {
-      target.classList.toggle('quiz-revealed');
-    }
-  };
-
-  const handleScroll = () => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const max = el.scrollHeight - el.clientHeight;
-    if (max <= 0) {
-      setScrollPct(100);
-      return;
-    }
-    setScrollPct(Math.min(100, Math.round((el.scrollTop / max) * 100)));
-  };
-
-  const scrollToHeading = (id: string) => {
-    const target = document.getElementById(id);
-    if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      setShowTocMobile(false);
-    }
-  };
-
-  if (!doc) {
-    if (isSyncing) {
-      const pct =
-        syncProgress && syncProgress.total > 0
-          ? Math.round((syncProgress.completed / syncProgress.total) * 100)
-          : 15;
-      return (
-        <div className="flex-1 flex items-center justify-center p-8 text-center">
-          <div className="w-full max-w-md space-y-4">
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
-              Syncing {repo?.label || 'GitHub Repository'}
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {syncProgress?.currentFile
-                ? `Downloading ${syncProgress.currentFile}...`
-                : 'Connecting to GitHub and caching offline files...'}
-            </p>
-            <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div
-                className="h-full bg-sky-600 dark:bg-sky-400 transition-all duration-200"
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-            {syncProgress && syncProgress.total > 0 && (
-              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                {syncProgress.completed} of {syncProgress.total} files
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div className="flex-1 flex items-center justify-center p-8 text-center">
-        <div className="max-w-md space-y-3">
-          <h2 className="text-xl font-semibold text-slate-900 dark:text-white">
-            Select a module to begin studying
-          </h2>
-          <p className="text-sm text-slate-600 dark:text-slate-400">
-            Pick a chapter from the sidebar or tap the subject switcher button to explore another Grade 12 subject.
-          </p>
-        </div>
-      </div>
+  const highlightedHtml = useMemo(() => {
+    if (!searchQuery.trim() || showJumpSheet) return renderedHtml;
+    const q = searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(?![^<]*>)(${q})`, 'gi');
+    return renderedHtml.replace(
+      regex,
+      '<mark class="bg-yellow-300 text-slate-900 rounded px-0.5">$1</mark>'
     );
-  }
+  }, [renderedHtml, searchQuery, showJumpSheet]);
 
-  const isCompleted = !!progress?.completed;
-  const isBookmarked = !!progress?.bookmarked;
+  const scrollToId = (id: string) => {
+    setShowJumpSheet(false);
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    const foundQ = questionItems.findIndex((q) => q.id === id);
+    if (foundQ >= 0) setQCursor(foundQ);
+  };
 
-  const fontSizeClass =
-    fontSize === 'sm' ? 'text-[15px]' : fontSize === 'lg' ? 'text-[18px]' : 'text-[16px]';
+  const stepQuestion = (delta: number) => {
+    if (questionItems.length === 0) return;
+    const nextIdx = Math.max(0, Math.min(questionItems.length - 1, qCursor + delta));
+    setQCursor(nextIdx);
+    scrollToId(questionItems[nextIdx].id);
+  };
 
-  const fontFamilyClass = fontFamily === 'serif' ? 'font-study-serif' : 'font-study-sans';
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const handleScroll = () => {
+      const { scrollTop, scrollHeight, clientHeight } = el;
+      const total = scrollHeight - clientHeight;
+      if (total <= 0) {
+        setScrollProgress(100);
+        return;
+      }
+      const pct = Math.min(100, Math.max(0, Math.round((scrollTop / total) * 100)));
+      setScrollProgress(pct);
+    };
+    el.addEventListener('scroll', handleScroll, { passive: true });
+    return () => el.removeEventListener('scroll', handleScroll);
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      onUpdateProgress(doc.id, scrollProgress);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [scrollProgress, doc.id, onUpdateProgress]);
+
+  const sizeClasses = {
+    sm: 'text-[14px] md:text-[15px]',
+    base: 'text-[16px] md:text-[17px]',
+    lg: 'text-[18px] md:text-[19px]',
+  }[fontSize];
+
+  const fontClass = fontFamily === 'serif' ? 'font-serif-study' : 'font-sans';
 
   return (
-    <div className="flex-1 flex flex-col min-w-0 h-full bg-white dark:bg-slate-950 relative">
-      {/* Subtle top reading progress line */}
-      <div className="h-0.5 w-full bg-slate-100 dark:bg-slate-900 shrink-0">
-        <div
-          className="h-full bg-sky-600 dark:bg-sky-400 transition-[width] duration-150"
-          style={{ width: `${scrollPct}%` }}
-        />
-      </div>
-
-      {/* Reader Utility Toolbar */}
-      <div className="flex items-center justify-between gap-3 px-4 sm:px-8 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 shrink-0">
-        {/* Unboxed breadcrumb / metadata */}
-        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0 truncate">
-          <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-            {doc.subject}
-          </span>
-          <span aria-hidden="true">/</span>
-          <span className="tabular-nums whitespace-nowrap">{doc.readTimeMinutes} min read</span>
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums whitespace-nowrap hidden sm:inline">
-            {formatBytes(doc.size)} offline
-          </span>
-          {!isOnline && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium whitespace-nowrap">
-                <WifiOff className="w-3 h-3" />
-                Offline
-              </span>
-            </>
-          )}
-        </div>
-
-        {/* Functional reader controls */}
-        <div className="flex items-center gap-1 shrink-0">
-          {rendered.hasQuizAnswers && (
+    <div className="flex flex-col h-full bg-white dark:bg-slate-950 transition-colors">
+      {/* Top Reader Toolbar */}
+      <header className="sticky top-0 z-20 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-2.5">
+        <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <button
-              type="button"
-              onClick={() => {
-                setQuizMode((v) => !v);
-                proseRef.current
-                  ?.querySelectorAll('.quiz-revealed')
-                  .forEach((el) => el.classList.remove('quiz-revealed'));
-              }}
-              aria-pressed={quizMode}
-              title="Mask Q&A answers to test yourself"
-              className={`min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                quizMode
-                  ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300'
+              onClick={onBack}
+              className="p-2 -ml-1 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              title="Back"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                {doc.subject}
+              </span>
+              <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
+                {doc.title}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {toc.length > 0 && (
+              <button
+                onClick={() => setShowJumpSheet(true)}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-bold shadow-sm hover:bg-purple-700 active:scale-95 transition-all"
+                title="Jump to Topic or Question"
+              >
+                <List className="w-4 h-4" />
+                <span>Topics ({toc.length})</span>
+              </button>
+            )}
+            <button
+              onClick={() => setShowSearch((v) => !v)}
+              className={`p-2 rounded-xl transition-colors ${
+                showSearch
+                  ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-400'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
+              title="Search inside document"
             >
-              {quizMode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              <span className="hidden sm:inline">{quizMode ? 'Quiz On' : 'Quiz Mode'}</span>
+              <Search className="w-4 h-4" />
             </button>
-          )}
-
-          {rendered.headings.length > 1 && (
             <button
-              type="button"
-              onClick={() => setShowTocMobile((v) => !v)}
-              aria-label="Toggle module outline"
-              className="xl:hidden min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              onClick={() => onToggleBookmark(doc.id)}
+              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              title="Bookmark"
             >
-              <List className="w-4 h-4" />
-              <span className="hidden sm:inline">Outline</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={onToggleFontFamily}
-            title="Switch Sans / Serif font"
-            aria-label="Switch reading font family"
-            className="min-h-[40px] px-2.5 flex items-center gap-1 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-          >
-            <Type className="w-4 h-4" />
-            <span className="hidden sm:inline">{fontFamily === 'serif' ? 'Serif' : 'Sans'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onCycleFontSize}
-            title="Adjust font size"
-            aria-label="Adjust font size"
-            className="min-h-[40px] min-w-[40px] px-2 flex items-center justify-center rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-          >
-            {fontSize === 'sm' ? 'A-' : fontSize === 'lg' ? 'A+' : 'A'}
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onToggleBookmark(doc)}
-            aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark module'}
-            className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg transition-colors cursor-pointer ${
-              isBookmarked
-                ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/40'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Bookmark className={`w-4 h-4 ${isBookmarked ? 'fill-current' : ''}`} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onToggleComplete(doc)}
-            className={`min-h-[40px] px-3 ml-1 inline-flex items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              isCompleted
-                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
-                : 'bg-sky-600 hover:bg-sky-700 text-white'
-            }`}
-          >
-            {isCompleted ? (
-              <>
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Completed</span>
-              </>
-            ) : (
-              <>
-                <Circle className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">Mark Done</span>
-                <span className="sm:hidden">Done</span>
-              </>
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Mobile collapsible outline */}
-      {showTocMobile && rendered.headings.length > 1 && (
-        <div className="xl:hidden border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-3 max-h-60 overflow-y-auto">
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">
-            In this module
-          </div>
-          <ul className="space-y-1">
-            {rendered.headings.map((h) => (
-              <li key={h.id}>
-                <button
-                  type="button"
-                  onClick={() => scrollToHeading(h.id)}
-                  className={`w-full text-left py-1.5 text-xs text-slate-700 dark:text-slate-300 hover:text-sky-600 dark:hover:text-sky-400 truncate cursor-pointer ${
-                    h.level === 3 ? 'pl-4' : ''
-                  }`}
-                >
-                  {h.text}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {/* Main Reader Scroll Area + Desktop Outline */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        <div
-          ref={scrollContainerRef}
-          onScroll={handleScroll}
-          className="flex-1 overflow-y-auto px-4 sm:px-8 lg:px-12 py-6 sm:py-8"
-        >
-          <article className="max-w-[72ch] mx-auto">
-            {/* Unboxed file source metadata */}
-            <div className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-              <span>{doc.fileName}</span>
-              <span aria-hidden="true">·</span>
-              <span>Synced {formatRelativeTime(doc.updatedAt)}</span>
-              {isCompleted && progress?.completedAt && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                    Completed {formatRelativeTime(progress.completedAt)}
-                  </span>
-                </>
+              {doc.isBookmarked ? (
+                <BookmarkCheck className="w-4 h-4 text-amber-500 fill-amber-500" />
+              ) : (
+                <Bookmark className="w-4 h-4" />
               )}
+            </button>
+            <button
+              onClick={onToggleTheme}
+              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              title="Toggle Theme"
+            >
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Reading progress bar */}
+        <div className="w-full h-1 bg-slate-100 dark:bg-slate-800 mt-2 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-indigo-600 dark:bg-indigo-400 transition-all duration-150"
+            style={{ width: `${scrollProgress}%` }}
+          />
+        </div>
+
+        {showSearch && (
+          <div className="max-w-6xl mx-auto mt-2.5 flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search in this note..."
+                autoFocus
+                className="w-full pl-9 pr-4 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery('')}
+                className="text-xs font-medium text-slate-500 hover:text-slate-700 px-2"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
+      </header>
+
+      {/* Main Content + Desktop Sidebar */}
+      <div className="flex-1 overflow-hidden flex">
+        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 pb-28">
+          <article className={`max-w-3xl mx-auto ${fontClass}`}>
+            <div className="mb-6 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400 mb-2">
+                <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-full">
+                  {doc.subject}
+                </span>
+                {doc.readTimeMinutes && (
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5" />
+                    {doc.readTimeMinutes} min read
+                  </span>
+                )}
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                {doc.title}
+              </h1>
             </div>
 
-            {doc.type === 'markdown' && (
-              <div
-                data-unit-theme={unitTheme}
-                className={`study-prose ${fontFamilyClass} ${fontSizeClass}`}
-                dangerouslySetInnerHTML={{ __html: rendered.html }}
-              />
-            )}
+            <div
+              className={`prose-custom ${sizeClasses}`}
+              dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+            />
 
-            {doc.type === 'docx' && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    {doc.subject} · {doc.title}
-                  </div>
-                  {(docxUrl || (repo && !repo.isStarterPack)) && (
-                    <a
-                      href={
-                        docxUrl ||
-                        `https://raw.githubusercontent.com/${encodeURIComponent(repo!.owner)}/${encodeURIComponent(
-                          repo!.repo
-                        )}/${encodeURIComponent(repo!.branch)}/${doc.path
-                          .split('/')
-                          .map((s) => encodeURIComponent(s))
-                          .join('/')}`
-                      }
-                      download={doc.fileName}
-                      target={docxUrl ? undefined : '_blank'}
-                      rel={docxUrl ? undefined : 'noopener noreferrer'}
-                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-100 transition-colors shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Download .docx</span>
-                    </a>
-                  )}
-                </div>
-
-                {/* Quick Lesson / Section Jump Strip */}
-                {rendered.headings.length > 2 && (
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                    {rendered.headings
-                      .filter((h) => h.level === 1 || rendered.headings.length <= 8)
-                      .slice(0, 8)
-                      .map((h) => (
-                        <button
-                          key={h.id}
-                          type="button"
-                          onClick={() => scrollToHeading(h.id)}
-                          className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:border-sky-400 dark:hover:border-sky-600 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap max-w-[220px] truncate transition-colors cursor-pointer shrink-0"
-                        >
-                          {h.text}
-                        </button>
-                      ))}
-                  </div>
-                )}
-
-                <div
-                  ref={proseRef}
-                  data-unit-theme={unitTheme}
-                  onClick={handleProseClick}
-                  className={`study-prose ${fontFamilyClass} ${fontSizeClass} ${
-                    quizMode ? 'quiz-mode-active' : ''
-                  }`}
-                  dangerouslySetInnerHTML={{ __html: rendered.html }}
-                />
-              </div>
-            )}
-
-            {doc.type === 'text' && (
-              <div className="space-y-4">
-                <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{doc.title}</h1>
-                <pre className="whitespace-pre-wrap font-study-mono text-sm leading-relaxed p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200">
-                  {doc.contentText}
-                </pre>
-              </div>
-            )}
-
-            {doc.type === 'html' && (
-              <div className="space-y-4">
-                <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{doc.title}</h1>
-                <iframe
-                  title={doc.title}
-                  sandbox="allow-same-origin"
-                  srcDoc={doc.contentText || ''}
-                  className="w-full min-h-[65vh] rounded-2xl border border-slate-200 dark:border-slate-800 bg-white"
-                />
-              </div>
-            )}
-
-            {doc.type === 'pdf' && (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{doc.title}</h1>
-                  {pdfUrl && (
-                    <a
-                      href={pdfUrl}
-                      download={doc.fileName}
-                      className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 dark:bg-sky-600 text-white text-sm font-medium hover:bg-slate-800 dark:hover:bg-sky-500 transition-colors"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Download PDF</span>
-                    </a>
-                  )}
-                </div>
-                {pdfUrl ? (
-                  <iframe
-                    title={doc.title}
-                    src={pdfUrl}
-                    className="w-full h-[72vh] rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900"
-                  />
-                ) : (
-                  <div className="p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-sm text-slate-600 dark:text-slate-400">
-                    Loading cached PDF document...
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Personal Study Notes */}
-            <section className="mt-10 pt-6 border-t border-slate-200 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setNotesOpen((v) => !v)}
-                className="w-full min-h-[44px] flex items-center justify-between gap-3 py-2 text-left cursor-pointer"
-              >
-                <span className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-                  <NotebookPen className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                  <span>Personal Study Notes</span>
-                  {draftNotes.trim() && (
-                    <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                      · Saved locally
-                    </span>
-                  )}
-                </span>
-                {notesOpen ? (
-                  <ChevronUp className="w-4 h-4 text-slate-400" />
-                ) : (
-                  <ChevronDown className="w-4 h-4 text-slate-400" />
-                )}
-              </button>
-
-              {notesOpen && (
-                <div className="mt-3 space-y-2">
-                  <textarea
-                    value={draftNotes}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setDraftNotes(val);
-                      onSaveNotes(doc, val);
-                    }}
-                    rows={4}
-                    placeholder="Jot down formulas, exam reminders, or questions for this module (saved offline)..."
-                    className="w-full p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-sky-500"
-                  />
-                </div>
-              )}
-            </section>
-
-            {/* Module Completion CTA & Prev/Next Footer */}
-            <footer className="mt-8 pt-6 pb-20 lg:pb-8 border-t border-slate-200 dark:border-slate-800 space-y-4">
-              <button
-                type="button"
-                onClick={() => onToggleComplete(doc)}
-                className={`w-full min-h-[48px] px-5 py-3 rounded-2xl flex items-center justify-center gap-2.5 text-sm font-semibold transition-colors cursor-pointer ${
-                  isCompleted
-                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
-                    : 'bg-slate-900 dark:bg-sky-600 text-white hover:bg-slate-800 dark:hover:bg-sky-500'
-                }`}
-              >
-                {isCompleted ? (
-                  <>
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>Module Completed — Tap to Undo</span>
-                  </>
-                ) : (
-                  <>
-                    <Circle className="w-5 h-5" />
-                    <span>Mark Module as Completed</span>
-                  </>
-                )}
-              </button>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {prevDoc ? (
-                  <button
-                    type="button"
-                    onClick={() => onSelectDoc(prevDoc)}
-                    className="min-h-[56px] p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900 text-left transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                      <ArrowLeft className="w-3.5 h-3.5" />
-                      <span>Previous module</span>
-                    </div>
-                    <div className="mt-1 text-sm font-medium text-slate-900 dark:text-white truncate">
-                      {prevDoc.title}
-                    </div>
-                  </button>
-                ) : (
-                  <div />
-                )}
-
-                {nextDoc && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectDoc(nextDoc)}
-                    className="min-h-[56px] p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-sky-400 dark:hover:border-sky-600 bg-white dark:bg-slate-900 text-right transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center justify-end gap-1.5 text-xs text-sky-700 dark:text-sky-400 font-medium">
-                      <span>Next module</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="mt-1 text-sm font-medium text-slate-900 dark:text-white truncate">
-                      {nextDoc.title}
-                    </div>
-                  </button>
-                )}
-              </div>
-            </footer>
+            <div className="mt-12 pt-6 border-t border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400">
+              Scholar-12 Study Reader • {scrollProgress}% read
+            </div>
           </article>
         </div>
 
-        {/* Desktop Table of Contents rail */}
-        {rendered.headings.length > 1 && (
-          <aside className="hidden xl:block w-64 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950 overflow-y-auto p-5">
-            <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-3">
-              Module Outline
+        {/* Desktop Outline Sidebar */}
+        {toc.length > 0 && (
+          <aside className="hidden lg:block w-72 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-4 overflow-y-auto">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
+              <List className="w-3.5 h-3.5" />
+              Topics & Questions ({toc.length})
             </div>
-            <nav aria-label="Module outline" className="space-y-1">
-              {rendered.headings.map((h) => (
+            <nav className="space-y-1">
+              {toc.map((item) => (
                 <button
-                  key={h.id}
-                  type="button"
-                  onClick={() => scrollToHeading(h.id)}
-                  className={`w-full text-left py-1.5 px-2 rounded-lg text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors truncate cursor-pointer ${
-                    h.level === 3 ? 'pl-5' : ''
+                  key={item.id}
+                  onClick={() => scrollToId(item.id)}
+                  className={`w-full text-left text-xs py-1.5 px-2 rounded-lg transition-colors flex items-start gap-1.5 ${
+                    item.kind === 'question'
+                      ? 'pl-4 text-orange-700 dark:text-orange-300 hover:bg-orange-50 dark:hover:bg-orange-950/40'
+                      : item.kind === 'lesson'
+                      ? 'font-bold text-indigo-800 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                      : 'pl-3 text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800'
                   }`}
                 >
-                  {h.text}
+                  <ChevronRight className="w-3 h-3 mt-0.5 shrink-0 opacity-60" />
+                  <span className="line-clamp-2">{item.text}</span>
                 </button>
               ))}
             </nav>
           </aside>
         )}
       </div>
+
+      {/* Floating Quick Question / Top Controls (Above MobileBottomNav) */}
+      {toc.length > 0 && (
+        <div className="fixed bottom-20 right-3 z-30 flex items-center gap-1.5 rounded-2xl bg-slate-900/90 dark:bg-slate-800/95 p-1.5 text-white shadow-xl backdrop-blur">
+          {questionItems.length > 0 && (
+            <>
+              <button
+                onClick={() => stepQuestion(-1)}
+                className="flex items-center gap-0.5 rounded-xl bg-teal-600 px-2.5 py-1.5 text-xs font-bold active:scale-95"
+                title="Previous Question"
+              >
+                <ChevronUp className="w-3.5 h-3.5" /> Q
+              </button>
+              <button
+                onClick={() => stepQuestion(1)}
+                className="flex items-center gap-0.5 rounded-xl bg-amber-600 px-2.5 py-1.5 text-xs font-bold active:scale-95"
+                title="Next Question"
+              >
+                <ChevronDown className="w-3.5 h-3.5" /> Q
+              </button>
+            </>
+          )}
+          <button
+            onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+            className="rounded-xl bg-pink-600 px-2.5 py-1.5 text-xs font-bold active:scale-95"
+            title="Scroll to Top"
+          >
+            Top
+          </button>
+        </div>
+      )}
+
+      {/* Mobile & Tablet Jump-to-Topic / Question Modal */}
+      {showJumpSheet && (
+        <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-sm">
+          <div className="max-h-[82vh] w-full max-w-xl mx-auto rounded-t-3xl bg-white dark:bg-slate-900 p-4 shadow-2xl flex flex-col">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-base font-extrabold text-purple-900 dark:text-purple-200">
+                Jump to Topic or Question
+              </h3>
+              <button
+                onClick={() => setShowJumpSheet(false)}
+                className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search topic or question (विषय / प्रश्न खोज्नुहोस्)..."
+              className="mt-3 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+            />
+
+            <div className="mt-2.5 flex gap-2">
+              {(['all', 'topic', 'question'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  onClick={() => setJumpFilter(tab)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold uppercase ${
+                    jumpFilter === tab
+                      ? 'bg-purple-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {tab === 'all' ? 'All' : tab === 'topic' ? 'Topics' : 'Questions'}
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-3 flex-1 overflow-y-auto space-y-2 pb-4">
+              {filteredToc.map((item) => (
+                <button
+                  key={item.id}
+                  onClick={() => scrollToId(item.id)}
+                  className={`w-full text-left rounded-xl px-3 py-2.5 text-sm font-semibold border-l-4 transition-colors ${
+                    item.kind === 'lesson'
+                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-950 dark:text-indigo-200 border-indigo-600'
+                      : item.kind === 'question'
+                      ? 'bg-orange-50 dark:bg-orange-950/40 text-orange-950 dark:text-orange-200 border-orange-500 ml-2'
+                      : 'bg-teal-50 dark:bg-teal-950/40 text-teal-950 dark:text-teal-200 border-teal-600 ml-2'
+                  }`}
+                >
+                  <span className="mr-2 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold uppercase bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                    {item.kind}
+                  </span>
+                  {item.text}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
