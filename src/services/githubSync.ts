@@ -1,6 +1,5 @@
 import mammoth from 'mammoth';
-import { GitHubRepoConfig, StudyDocument } from '../types/study';
-import { inferSubjectFromPath } from '../utils/subjects';
+import { GitHubRepoConfig, StudyDocument, Subject } from '../types/study';
 
 export interface ParsedGitHubInput {
   owner: string;
@@ -10,6 +9,21 @@ export interface ParsedGitHubInput {
 }
 
 const ALLOWED_EXTS = ['.md', '.markdown', '.txt', '.html', '.htm', '.docx'];
+
+function inferSubjectFromPath(path: string): Subject {
+  const lower = path.toLowerCase();
+  if (lower.includes('soc') || lower.includes('social')) return 'Social Studies';
+  if (lower.includes('nep')) return 'Nepali';
+  if (lower.includes('eng')) return 'English';
+  if (lower.includes('math')) return 'Mathematics';
+  if (lower.includes('phy')) return 'Physics';
+  if (lower.includes('chem')) return 'Chemistry';
+  if (lower.includes('bio')) return 'Biology';
+  if (lower.includes('comp') || lower.includes('cs')) return 'Computer Science';
+  if (lower.includes('econ')) return 'Economics';
+  if (lower.includes('acc')) return 'Accountancy';
+  return 'General Notes';
+}
 
 export function parseGitHubInput(input: string): ParsedGitHubInput | null {
   const cleaned = input.trim().replace(/\/+$/, '');
@@ -401,7 +415,7 @@ export async function registerPeriodicBackgroundSync(): Promise<boolean> {
       return true;
     }
   } catch {
-    // Periodic background sync not supported in this WebView/browser
+    // Periodic background sync not supported
   }
   return false;
 }
