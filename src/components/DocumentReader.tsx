@@ -35,6 +35,72 @@ interface TocItem {
   kind: 'lesson' | 'topic' | 'question';
 }
 
+class ReaderErrorBoundary extends React.Component<
+  { onBack: () => void; children: React.ReactNode },
+  { error: string | null }
+> {
+  state = { error: null as string | null };
+
+  static getDerivedStateFromError(err: unknown) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex flex-col h-full bg-white dark:bg-slate-950 p-6">
+          <button
+            onClick={this.props.onBack}
+            className="self-start flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-bold"
+          >
+            <ArrowLeft className="w-4 h-4" /> Back
+          </button>
+          <div className="mt-6 rounded-2xl border-2 border-red-300 bg-red-50 p-4 text-red-900 text-sm">
+            <p className="font-bold mb-1">Could not display this document:</p>
+            <p className="font-mono text-xs break-all">{this.state.error}</p>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function safeSanitizeHtml(rawHtml: string): string {
+  try {
+    const candidate = DOMPurify as unknown as {
+      sanitize?: (html: string, cfg?: Record<string, unknown>) => string;
+      default?: {
+        sanitize?: (html: string, cfg?: Record<string, unknown>) => string;
+      };
+    };
+    const sanitizeFn =
+      typeof candidate?.sanitize === 'function'
+        ? candidate.sanitize.bind(candidate)
+        : typeof candidate?.default?.sanitize === 'function'
+        ? candidate.default.sanitize.bind(candidate.default)
+        : null;
+
+    if (sanitizeFn) {
+      return sanitizeFn(rawHtml, { ADD_ATTR: ['id', 'class'] });
+    }
+  } catch {
+    // Fall back to DOMParser sanitization below
+  }
+
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(rawHtml, 'text/html');
+  doc.querySelectorAll('script, style, iframe, object, embed').forEach((el) => el.remove());
+  doc.querySelectorAll('*').forEach((el) => {
+    Array.from(el.attributes).forEach((attr) => {
+      if (attr.name.toLowerCase().startsWith('on')) {
+        el.removeAttribute(attr.name);
+      }
+    });
+  });
+  return doc.body.innerHTML;
+}
+
 const QUESTION_RE =
   /^(★|◆|Q\.?\s*\d+|Question\s*\d+|प्रश्न\s*(नं\.?)?\s*[०-९\d]+|\([क-हa-z]\)\s)/i;
 
@@ -64,7 +130,6 @@ function enhanceDocumentHtml(cleanHtml: string): { html: string; toc: TocItem[] 
   let counter = 0;
   const nextId = (prefix: string) => `${prefix}-${++counter}`;
 
-  // 1. Index & style standard Word headings (h1-h6)
   root.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((el) => {
     const text = (el.textContent || '').trim();
     if (!text) return;
@@ -80,7 +145,6 @@ function enhanceDocumentHtml(cleanHtml: string): { html: string; toc: TocItem[] 
     toc.push({ id, text, level: tagNum, kind: isLesson ? 'lesson' : 'topic' });
   });
 
-  // 2. Process .docx paragraphs: bold headings, callouts (🔑/💡/⚠), and Question cards
   const children = Array.from(root.children);
   for (const el of children) {
     if (el.tagName.toLowerCase() !== 'p') continue;
@@ -161,7 +225,6 @@ function enhanceDocumentHtml(cleanHtml: string): { html: string; toc: TocItem[] 
     }
   }
 
-  // 3. Convert first row of mammoth .docx tables into <th> headers & wrap for horizontal scroll
   root.querySelectorAll('table').forEach((table) => {
     const firstRow = table.querySelector('tr');
     if (firstRow && !firstRow.querySelector('th')) {
@@ -186,7 +249,7 @@ function enhanceDocumentHtml(cleanHtml: string): { html: string; toc: TocItem[] 
   return { html: root.innerHTML, toc };
 }
 
-export const DocumentReader: React.FC<DocumentReaderProps> = ({
+const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
   doc,
   theme,
   fontFamily,
@@ -205,23 +268,33 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const { html: renderedHtml, toc } = useMemo(() => {
+    const content = doc.content || '';
+    if (!content.trim()) {
+      return {
+        html: '<p>No content found inside this note. Please tap Sync again or check the .docx file.</p>',
+        toc: [],
+      };
+    }
+
     let rawHtml = '';
     if (doc.format === 'html' || doc.format === 'docx') {
-      rawHtml = doc.content;
+      rawHtml = content;
     } else if (doc.format === 'markdown') {
-      rawHtml = marked.parse(doc.content, { async: false }) as string;
+      rawHtml = marked.parse(content, { async: false }) as string;
     } else {
-      rawHtml = doc.content
+      rawHtml = content
         .split('\n\n')
         .map((p) => `<p>${p.replace(/\n/g, '<br/>')}</p>`)
         .join('');
     }
 
-    const sanitized = DOMPurify.sanitize(rawHtml, {
-      ADD_ATTR: ['id', 'class'],
-    });
-    return enhanceDocumentHtml(sanitized);
-  }, [doc]);
+    const sanitized = safeSanitizeHtml(rawHtml);
+    try {
+      return enhanceDocumentHtml(sanitized);
+    } catch {
+      return { html: sanitized, toc: [] };
+    }
+  }, [doc.content, doc.format]);
 
   const questionItems = useMemo(() => toc.filter((t) => t.kind === 'question'), [toc]);
 
@@ -297,7 +370,6 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
 
   return (
     <div className="flex flex-col h-full bg-white dark:bg-slate-950 transition-colors">
-      {/* Top Reader Toolbar */}
       <header className="sticky top-0 z-20 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-2.5">
         <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -361,7 +433,6 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
           </div>
         </div>
 
-        {/* Reading progress bar */}
         <div className="w-full h-1 bg-slate-100 dark:bg-slate-800 mt-2 rounded-full overflow-hidden">
           <div
             className="h-full bg-indigo-600 dark:bg-indigo-400 transition-all duration-150"
@@ -394,7 +465,6 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
         )}
       </header>
 
-      {/* Main Content + Desktop Sidebar */}
       <div className="flex-1 overflow-hidden flex">
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 pb-28">
           <article className={`max-w-3xl mx-auto ${fontClass}`}>
@@ -426,7 +496,6 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
           </article>
         </div>
 
-        {/* Desktop Outline Sidebar */}
         {toc.length > 0 && (
           <aside className="hidden lg:block w-72 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-4 overflow-y-auto">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
@@ -455,7 +524,6 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
         )}
       </div>
 
-      {/* Floating Quick Question / Top Controls (Above MobileBottomNav) */}
       {toc.length > 0 && (
         <div className="fixed bottom-20 right-3 z-30 flex items-center gap-1.5 rounded-2xl bg-slate-900/90 dark:bg-slate-800/95 p-1.5 text-white shadow-xl backdrop-blur">
           {questionItems.length > 0 && (
@@ -486,7 +554,6 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
         </div>
       )}
 
-      {/* Mobile & Tablet Jump-to-Topic / Question Modal */}
       {showJumpSheet && (
         <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-sm">
           <div className="max-h-[82vh] w-full max-w-xl mx-auto rounded-t-3xl bg-white dark:bg-slate-900 p-4 shadow-2xl flex flex-col">
@@ -552,3 +619,9 @@ export const DocumentReader: React.FC<DocumentReaderProps> = ({
     </div>
   );
 };
+
+export const DocumentReader: React.FC<DocumentReaderProps> = (props) => (
+  <ReaderErrorBoundary onBack={props.onBack}>
+    <DocumentReaderInner {...props} />
+  </ReaderErrorBoundary>
+);
