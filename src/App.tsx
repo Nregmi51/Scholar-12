@@ -228,7 +228,24 @@ export default function App() {
     }
     return subjects.find((s) => s.slug === activeSubjectSlug) || subjects[0];
   }, [subjects, activeSubjectSlug, allSubjectsSummary]);
+useEffect(() => {
+    const isSubView = Boolean(activeDocId) || activeTab !== 'home';
+    if (isSubView && (!window.history.state || !window.history.state.scholarSubView)) {
+      window.history.pushState({ scholarSubView: true }, '');
+    }
+  }, [activeDocId, activeTab]);
 
+  useEffect(() => {
+    const onPopState = () => {
+      if (activeDocId) {
+        setActiveDocId(null);
+      } else if (activeTab !== 'home') {
+        setActiveTab('home');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [activeDocId, activeTab]);
   const activeDoc = useMemo(() => {
     if (!activeDocKey) return activeSubject?.modules[0] || null;
     return docs.find((d) => d.key === activeDocKey) || activeSubject?.modules[0] || null;
