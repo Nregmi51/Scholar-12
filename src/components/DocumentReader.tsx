@@ -2,30 +2,51 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import {
-  ArrowLeft,
   Bookmark,
   BookmarkCheck,
-  Clock,
-  List,
-  Search,
-  Sun,
-  Moon,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
-  ChevronDown,
+  Clock,
+  List,
+  Moon,
+  Search,
+  StickyNote,
+  Sun,
+  Type,
   X,
 } from 'lucide-react';
-import { StudyDocument, ThemeMode, FontFamily, FontSize } from '../types/study';
+import type { SyncProgressInfo } from '../services/githubSync';
+import type {
+  FontFamily,
+  FontSize,
+  ModuleProgress,
+  RepoConfig,
+  StudyDocument,
+  ThemeMode,
+} from '../types/study';
 
 interface DocumentReaderProps {
-  doc: StudyDocument;
+  doc: StudyDocument | null;
+  repo?: RepoConfig;
+  progress?: ModuleProgress;
+  prevDoc: StudyDocument | null;
+  nextDoc: StudyDocument | null;
   theme: ThemeMode;
   fontFamily: FontFamily;
   fontSize: FontSize;
-  onBack: () => void;
-  onToggleBookmark: (id: string) => void;
+  isOnline: boolean;
+  isSyncing: boolean;
+  syncProgress: SyncProgressInfo | null;
   onToggleTheme: () => void;
-  onUpdateProgress: (id: string, progress: number) => void;
+  onToggleFontFamily: () => void;
+  onCycleFontSize: () => void;
+  onToggleComplete: (doc: StudyDocument) => void;
+  onToggleBookmark: (doc: StudyDocument) => void;
+  onSaveNotes: (doc: StudyDocument, notes: string) => void;
+  onSelectDoc: (doc: StudyDocument) => void;
 }
 
 interface TocItem {
@@ -36,7 +57,7 @@ interface TocItem {
 }
 
 class ReaderErrorBoundary extends React.Component<
-  { onBack: () => void; children: React.ReactNode },
+  { children: React.ReactNode },
   { error: string | null }
 > {
   state = { error: null as string | null };
@@ -48,14 +69,8 @@ class ReaderErrorBoundary extends React.Component<
   render() {
     if (this.state.error) {
       return (
-        <div className="flex flex-col h-full bg-white dark:bg-slate-950 p-6">
-          <button
-            onClick={this.props.onBack}
-            className="self-start flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-bold"
-          >
-            <ArrowLeft className="w-4 h-4" /> Back
-          </button>
-          <div className="mt-6 rounded-2xl border-2 border-red-300 bg-red-50 p-4 text-red-900 text-sm">
+        <div className="p-6">
+          <div className="rounded-2xl border-2 border-red-300 bg-red-50 p-4 text-red-900 text-sm">
             <p className="font-bold mb-1">Could not display this document:</p>
             <p className="font-mono text-xs break-all">{this.state.error}</p>
           </div>
@@ -85,7 +100,7 @@ function safeSanitizeHtml(rawHtml: string): string {
       return sanitizeFn(rawHtml, { ADD_ATTR: ['id', 'class'] });
     }
   } catch {
-    // Fall back to DOMParser sanitization below
+    // Fallback below
   }
 
   const parser = new DOMParser();
@@ -103,7 +118,6 @@ function safeSanitizeHtml(rawHtml: string): string {
 
 const QUESTION_RE =
   /^(★|◆|Q\.?\s*\d+|Question\s*\d+|प्रश्न\s*(नं\.?)?\s*[०-९\d]+|\([क-हa-z]\)\s)/i;
-
 const NUMBERED_QUESTION_RE = /^([०-९\d]+)\.\s+.+[?।]$/;
 const LESSON_BOLD_RE = /^(पाठ\s*[०-९\d]+|Unit[-\s]*\d+|एकाइ\s*[०-९\d]+|Lesson\s*\d+)/i;
 
@@ -251,35 +265,66 @@ function enhanceDocumentHtml(cleanHtml: string): { html: string; toc: TocItem[] 
 
 const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
   doc,
+  progress,
+  prevDoc,
+  nextDoc,
   theme,
   fontFamily,
   fontSize,
-  onBack,
-  onToggleBookmark,
+  isSyncing,
+  syncProgress,
   onToggleTheme,
-  onUpdateProgress,
+  onToggleFontFamily,
+  onCycleFontSize,
+  onToggleComplete,
+  onToggleBookmark,
+  onSaveNotes,
+  onSelectDoc,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [showJumpSheet, setShowJumpSheet] = useState(false);
   const [jumpFilter, setJumpFilter] = useState<'all' | 'topic' | 'question'>('all');
   const [qCursor, setQCursor] = useState(0);
-  const [scrollProgress, setScrollProgress] = useState(doc.progress || 0);
+  const [showNotes, setShowNotes] = useState(false);
+  const [notesDraft, setNotesDraft] = useState(progress?.notes || '');
+  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    setNotesDraft(progress?.notes || '');
+  }, [doc?.key, progress?.notes]);
+
+  useEffect(() => {
+    if (doc?.type === 'pdf' && doc.blobData) {
+      const url = URL.createObjectURL(doc.blobData);
+      setPdfUrl(url);
+      return () => URL.revokeObjectURL(url);
+    }
+    setPdfUrl(null);
+  }, [doc]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+    setQCursor(0);
+  }, [doc?.key]);
+
   const { html: renderedHtml, toc } = useMemo(() => {
-    const content = doc.content || '';
+    if (!doc) return { html: '', toc: [] };
+    if (doc.type === 'pdf') return { html: '', toc: [] };
+
+    const content = doc.contentText || '';
     if (!content.trim()) {
       return {
-        html: '<p>No content found inside this note. Please tap Sync again or check the .docx file.</p>',
+        html: '<p>No content found inside this note. Open the GitHub tab and tap Force Full Sync.</p>',
         toc: [],
       };
     }
 
     let rawHtml = '';
-    if (doc.format === 'html' || doc.format === 'docx') {
+    if (doc.type === 'html' || doc.type === 'docx') {
       rawHtml = content;
-    } else if (doc.format === 'markdown') {
+    } else if (doc.type === 'markdown') {
       rawHtml = marked.parse(content, { async: false }) as string;
     } else {
       rawHtml = content
@@ -294,7 +339,7 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
     } catch {
       return { html: sanitized, toc: [] };
     }
-  }, [doc.content, doc.format]);
+  }, [doc]);
 
   const questionItems = useMemo(() => toc.filter((t) => t.kind === 'question'), [toc]);
 
@@ -336,29 +381,13 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
     scrollToId(questionItems[nextIdx].id);
   };
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const handleScroll = () => {
-      const { scrollTop, scrollHeight, clientHeight } = el;
-      const total = scrollHeight - clientHeight;
-      if (total <= 0) {
-        setScrollProgress(100);
-        return;
-      }
-      const pct = Math.min(100, Math.max(0, Math.round((scrollTop / total) * 100)));
-      setScrollProgress(pct);
-    };
-    el.addEventListener('scroll', handleScroll, { passive: true });
-    return () => el.removeEventListener('scroll', handleScroll);
-  }, []);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      onUpdateProgress(doc.id, scrollProgress);
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [scrollProgress, doc.id, onUpdateProgress]);
+  if (!doc) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+        Select a unit from the list or tap GitHub Sync to load your notes.
+      </div>
+    );
+  }
 
   const sizeClasses = {
     sm: 'text-[14px] md:text-[15px]',
@@ -369,133 +398,209 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
   const fontClass = fontFamily === 'serif' ? 'font-serif-study' : 'font-sans';
 
   return (
-    <div className="flex flex-col h-full bg-white dark:bg-slate-950 transition-colors">
-      <header className="sticky top-0 z-20 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-2.5">
-        <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              onClick={onBack}
-              className="p-2 -ml-1 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              title="Back"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="min-w-0">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                {doc.subject}
-              </span>
-              <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
-                {doc.title}
-              </h1>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
+    <div className="flex flex-col flex-1 min-h-0 bg-white dark:bg-slate-950">
+      {/* Reader Control Bar */}
+      <div className="sticky top-0 z-10 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-2">
+        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5">
             {toc.length > 0 && (
               <button
+                type="button"
                 onClick={() => setShowJumpSheet(true)}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-bold shadow-sm hover:bg-purple-700 active:scale-95 transition-all"
-                title="Jump to Topic or Question"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-bold shadow-sm hover:bg-purple-700 active:scale-95"
               >
                 <List className="w-4 h-4" />
                 <span>Topics ({toc.length})</span>
               </button>
             )}
             <button
+              type="button"
               onClick={() => setShowSearch((v) => !v)}
               className={`p-2 rounded-xl transition-colors ${
                 showSearch
-                  ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-400'
+                  ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
-              title="Search inside document"
+              title="Search"
             >
               <Search className="w-4 h-4" />
             </button>
             <button
-              onClick={() => onToggleBookmark(doc.id)}
-              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              type="button"
+              onClick={onCycleFontSize}
+              className="px-2 py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="Font size"
+            >
+              A{fontSize === 'lg' ? '+' : fontSize === 'sm' ? '-' : ''}
+            </button>
+            <button
+              type="button"
+              onClick={onToggleFontFamily}
+              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="Toggle Serif/Sans"
+            >
+              <Type className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="Toggle Theme"
+            >
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowNotes((v) => !v)}
+              className={`p-2 rounded-xl transition-colors ${
+                showNotes
+                  ? 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+              title="Personal Notes"
+            >
+              <StickyNote className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleBookmark(doc)}
+              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               title="Bookmark"
             >
-              {doc.isBookmarked ? (
+              {progress?.bookmarked ? (
                 <BookmarkCheck className="w-4 h-4 text-amber-500 fill-amber-500" />
               ) : (
                 <Bookmark className="w-4 h-4" />
               )}
             </button>
             <button
-              onClick={onToggleTheme}
-              className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              title="Toggle Theme"
+              type="button"
+              onClick={() => onToggleComplete(doc)}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                progress?.completed
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+              }`}
             >
-              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>{progress?.completed ? 'Done' : 'Mark Done'}</span>
             </button>
           </div>
         </div>
 
-        <div className="w-full h-1 bg-slate-100 dark:bg-slate-800 mt-2 rounded-full overflow-hidden">
-          <div
-            className="h-full bg-indigo-600 dark:bg-indigo-400 transition-all duration-150"
-            style={{ width: `${scrollProgress}%` }}
-          />
-        </div>
+        {isSyncing && syncProgress && (
+          <div className="mt-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 text-center">
+            Syncing {syncProgress.currentFile || '...'} ({syncProgress.completed}/{syncProgress.total})
+          </div>
+        )}
 
         {showSearch && (
-          <div className="max-w-6xl mx-auto mt-2.5 flex items-center gap-2">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search in this note..."
-                autoFocus
-                className="w-full pl-9 pr-4 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div>
+          <div className="max-w-5xl mx-auto mt-2 flex items-center gap-2">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search inside this unit..."
+              autoFocus
+              className="flex-1 px-3 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900"
+            />
             {searchQuery && (
               <button
+                type="button"
                 onClick={() => setSearchQuery('')}
-                className="text-xs font-medium text-slate-500 hover:text-slate-700 px-2"
+                className="text-xs font-semibold text-slate-500 px-2"
               >
                 Clear
               </button>
             )}
           </div>
         )}
-      </header>
 
-      <div className="flex-1 overflow-hidden flex">
-        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 pb-28">
+        {showNotes && (
+          <div className="max-w-5xl mx-auto mt-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900">
+            <textarea
+              rows={3}
+              value={notesDraft}
+              onChange={(e) => setNotesDraft(e.target.value)}
+              placeholder="Write your study notes for this unit..."
+              className="w-full text-xs bg-white dark:bg-slate-900 rounded-lg p-2 border border-amber-200 dark:border-slate-700"
+            />
+            <div className="flex justify-end mt-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveNotes(doc, notesDraft);
+                  setShowNotes(false);
+                }}
+                className="px-3 py-1 rounded-lg bg-amber-600 text-white text-xs font-bold"
+              >
+                Save Note
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Main Content + Desktop Sidebar */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 sm:px-8 py-5 pb-28">
           <article className={`max-w-3xl mx-auto ${fontClass}`}>
-            <div className="mb-6 pb-4 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400 mb-2">
-                <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-full">
+            <div className="mb-5 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+                <span className="font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-full">
                   {doc.subject}
                 </span>
-                {doc.readTimeMinutes && (
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="w-3.5 h-3.5" />
-                    {doc.readTimeMinutes} min read
-                  </span>
-                )}
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5" />
+                  {doc.readTimeMinutes} min read
+                </span>
               </div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">
                 {doc.title}
               </h1>
             </div>
 
-            <div
-              className={`prose-custom ${sizeClasses}`}
-              dangerouslySetInnerHTML={{ __html: highlightedHtml }}
-            />
+            {doc.type === 'pdf' && pdfUrl ? (
+              <iframe src={pdfUrl} title={doc.title} className="w-full h-[75vh] rounded-xl border" />
+            ) : (
+              <div
+                className={`prose-custom ${sizeClasses}`}
+                dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+              />
+            )}
 
-            <div className="mt-12 pt-6 border-t border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400">
-              Scholar-12 Study Reader • {scrollProgress}% read
+            {/* Prev / Next Module Footer */}
+            <div className="mt-10 pt-5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              {prevDoc ? (
+                <button
+                  type="button"
+                  onClick={() => onSelectDoc(prevDoc)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold max-w-[48%] truncate"
+                >
+                  <ChevronLeft className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{prevDoc.title}</span>
+                </button>
+              ) : (
+                <div />
+              )}
+              {nextDoc && (
+                <button
+                  type="button"
+                  onClick={() => onSelectDoc(nextDoc)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold max-w-[48%] truncate"
+                >
+                  <span className="truncate">{nextDoc.title}</span>
+                  <ChevronRight className="w-4 h-4 shrink-0" />
+                </button>
+              )}
             </div>
           </article>
         </div>
 
+        {/* Desktop Outline Sidebar */}
         {toc.length > 0 && (
           <aside className="hidden lg:block w-72 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 p-4 overflow-y-auto">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
@@ -506,6 +611,7 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
               {toc.map((item) => (
                 <button
                   key={item.id}
+                  type="button"
                   onClick={() => scrollToId(item.id)}
                   className={`w-full text-left text-xs py-1.5 px-2 rounded-lg transition-colors flex items-start gap-1.5 ${
                     item.kind === 'question'
@@ -524,36 +630,38 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
         )}
       </div>
 
+      {/* Floating Prev/Next Question + Top Buttons */}
       {toc.length > 0 && (
         <div className="fixed bottom-20 right-3 z-30 flex items-center gap-1.5 rounded-2xl bg-slate-900/90 dark:bg-slate-800/95 p-1.5 text-white shadow-xl backdrop-blur">
           {questionItems.length > 0 && (
             <>
               <button
+                type="button"
                 onClick={() => stepQuestion(-1)}
                 className="flex items-center gap-0.5 rounded-xl bg-teal-600 px-2.5 py-1.5 text-xs font-bold active:scale-95"
-                title="Previous Question"
               >
                 <ChevronUp className="w-3.5 h-3.5" /> Q
               </button>
               <button
+                type="button"
                 onClick={() => stepQuestion(1)}
                 className="flex items-center gap-0.5 rounded-xl bg-amber-600 px-2.5 py-1.5 text-xs font-bold active:scale-95"
-                title="Next Question"
               >
                 <ChevronDown className="w-3.5 h-3.5" /> Q
               </button>
             </>
           )}
           <button
+            type="button"
             onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
             className="rounded-xl bg-pink-600 px-2.5 py-1.5 text-xs font-bold active:scale-95"
-            title="Scroll to Top"
           >
             Top
           </button>
         </div>
       )}
 
+      {/* Mobile Topics & Questions Jump Drawer */}
       {showJumpSheet && (
         <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-sm">
           <div className="max-h-[82vh] w-full max-w-xl mx-auto rounded-t-3xl bg-white dark:bg-slate-900 p-4 shadow-2xl flex flex-col">
@@ -562,6 +670,7 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
                 Jump to Topic or Question
               </h3>
               <button
+                type="button"
                 onClick={() => setShowJumpSheet(false)}
                 className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
               >
@@ -581,6 +690,7 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
               {(['all', 'topic', 'question'] as const).map((tab) => (
                 <button
                   key={tab}
+                  type="button"
                   onClick={() => setJumpFilter(tab)}
                   className={`rounded-lg px-3 py-1.5 text-xs font-bold uppercase ${
                     jumpFilter === tab
@@ -597,6 +707,7 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
               {filteredToc.map((item) => (
                 <button
                   key={item.id}
+                  type="button"
                   onClick={() => scrollToId(item.id)}
                   className={`w-full text-left rounded-xl px-3 py-2.5 text-sm font-semibold border-l-4 transition-colors ${
                     item.kind === 'lesson'
@@ -621,7 +732,7 @@ const DocumentReaderInner: React.FC<DocumentReaderProps> = ({
 };
 
 export const DocumentReader: React.FC<DocumentReaderProps> = (props) => (
-  <ReaderErrorBoundary onBack={props.onBack}>
+  <ReaderErrorBoundary key={props.doc?.key || 'empty'}>
     <DocumentReaderInner {...props} />
   </ReaderErrorBoundary>
 );
