@@ -4,7 +4,7 @@ import { GitHubRepoConfig, StudyDocument, Subject } from '../types/study';
 export interface ParsedGitHubInput {
   owner: string;
   repo: string;
-  branch?: string;
+  branch: string;
   path: string;
 }
 
@@ -26,6 +26,7 @@ function inferSubjectFromPath(path: string): Subject {
 }
 
 export function parseGitHubInput(input: string): ParsedGitHubInput | null {
+  if (typeof input !== 'string') return null;
   const cleaned = input.trim().replace(/\/+$/, '');
   if (!cleaned) return null;
 
@@ -34,6 +35,7 @@ export function parseGitHubInput(input: string): ParsedGitHubInput | null {
     return {
       owner: shortMatch[1],
       repo: shortMatch[2],
+      branch: 'main',
       path: shortMatch[3] || '',
     };
   }
@@ -46,11 +48,11 @@ export function parseGitHubInput(input: string): ParsedGitHubInput | null {
 
     const owner = parts[0];
     const repo = parts[1].replace(/\.git$/, '');
-    let branch: string | undefined;
+    let branch = 'main';
     let path = '';
 
     if (parts.length >= 4 && (parts[2] === 'tree' || parts[2] === 'blob')) {
-      branch = parts[3];
+      branch = parts[3] || 'main';
       path = parts.slice(4).join('/');
     } else if (parts.length > 2) {
       path = parts.slice(2).join('/');
@@ -131,6 +133,7 @@ function extractBodyFromHtmlOrMht(raw: string): string {
   return body
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
     .trim();
 }
 
@@ -294,23 +297,41 @@ async function collectFilesFromContents(
 }
 
 export async function syncGitHubRepository(
-  repoInput: string,
+  repoOrInput: GitHubRepoConfig | string,
   token?: string,
   onProgress?: (status: string) => void
-): Promise<{ docs: StudyDocument[]; repoConfig: GitHubRepoConfig }> {
-  const parsed = parseGitHubInput(repoInput);
-  if (!parsed) {
-    throw new Error('Invalid GitHub repository URL. Example: https://github.com/Nregmi51/Soc-Docx-12');
+): Promise<StudyDocument[]> {
+  let owner = '';
+  let repo = '';
+  let branch: string | undefined;
+  let path = '';
+
+  if (typeof repoOrInput === 'string') {
+    const parsed = parseGitHubInput(repoOrInput);
+    if (!parsed) {
+      throw new Error('Invalid GitHub repository URL. Example: https://github.com/Nregmi51/Soc-Docx-12');
+    }
+    owner = parsed.owner;
+    repo = parsed.repo;
+    branch = parsed.branch;
+    path = parsed.path;
+  } else if (repoOrInput && typeof repoOrInput === 'object') {
+    owner = repoOrInput.owner;
+    repo = repoOrInput.repo;
+    branch = repoOrInput.branch;
+    path = repoOrInput.path || '';
   }
 
-  const { owner, repo, path } = parsed;
-  let branch = parsed.branch;
+  if (!owner || !repo) {
+    throw new Error('Repository owner and name are required.');
+  }
 
+  const safeToken = typeof token === 'string' ? token.trim() : '';
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github.v3+json',
   };
-  if (token?.trim()) {
-    headers['Authorization'] = `Bearer ${token.trim()}`;
+  if (safeToken) {
+    headers['Authorization'] = `Bearer ${safeToken}`;
   }
 
   onProgress?.(`Connecting to ${owner}/${repo}...`);
@@ -327,13 +348,12 @@ export async function syncGitHubRepository(
     }
   }
 
-  onProgress?.('Listing study files...');
   const files = await collectFilesFromContents(owner, repo, path, branch, headers);
   const docs: StudyDocument[] = [];
 
   const rawHeaders: Record<string, string> = {};
-  if (token?.trim()) {
-    rawHeaders['Authorization'] = `Bearer ${token.trim()}`;
+  if (safeToken) {
+    rawHeaders['Authorization'] = `Bearer ${safeToken}`;
   }
 
   for (let i = 0; i < files.length; i++) {
@@ -382,21 +402,12 @@ export async function syncGitHubRepository(
     });
   }
 
-  const repoConfig: GitHubRepoConfig = {
-    id: `${owner}/${repo}${path ? `/${path}` : ''}`,
-    owner,
-    repo,
-    branch: branch || 'main',
-    path,
-    lastSyncedAt: new Date().toISOString(),
-    autoSyncEnabled: true,
-    docCount: docs.length,
-  };
-
-  return { docs, repoConfig };
+  return docs;
 }
 
-export async function registerPeriodicBackgroundSync(): Promise<boolean> {
+export async function registerPeriodicBackgroundSync(
+  _onSync?: () => Promise<void> | void
+): Promise<boolean> {
   try {
     if (!('serviceWorker' in navigator)) return false;
     const reg = await navigator.serviceWorker.ready;
