@@ -76,7 +76,31 @@ export default function App() {
       setToastMessage(null);
     }, 3500);
   }, []);
+const navigateTab = useCallback((tab: AppTab) => {
+    if (tab !== 'home' && (!window.history.state || !window.history.state.scholarSubView)) {
+      window.history.pushState({ scholarSubView: true }, '');
+    }
+    setActiveTab(tab);
+  }, []);
 
+  useEffect(() => {
+    const onPopState = () => {
+      if (subjectSheetOpen) {
+        setSubjectSheetOpen(false);
+        return;
+      }
+      if (activeTab === 'study' && mobileStudyMode === 'reader') {
+        setMobileStudyMode('list');
+        window.history.pushState({ scholarSubView: true }, '');
+        return;
+      }
+      if (activeTab !== 'home') {
+        setActiveTab('home');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [activeTab, mobileStudyMode, subjectSheetOpen]);
   // Sync dark mode class onto <html>
   useEffect(() => {
     document.documentElement.classList.toggle('dark', prefs.theme === 'dark');
@@ -380,7 +404,7 @@ useEffect(() => {
       setProgressMap((prev) => ({ ...prev, [doc.key]: updated }));
       await saveModuleProgress(updated);
     },
-    [progressMap, activeSubjectSlug]
+   [progressMap, activeSubjectSlug, navigateTab]
   );
 
   const handleToggleComplete = useCallback(
@@ -447,14 +471,14 @@ useEffect(() => {
   const handleSelectSubject = useCallback(
     (subject: SubjectSummary, openNextModule = true) => {
       setActiveSubjectSlug(subject.slug);
-      setActiveTab('study');
+      navigateTab('study');
       if (openNextModule && subject.nextModule) {
         handleSelectDoc(subject.nextModule, subject.slug);
       } else {
         setMobileStudyMode('list');
       }
     },
-    [handleSelectDoc]
+   [handleSelectDoc, navigateTab]
   );
 
   const handleSelectRepo = useCallback(
@@ -468,7 +492,7 @@ useEffect(() => {
         await performSync(selected, true, false);
         return;
       }
-      setActiveTab('study');
+      navigateTab('study');
       setMobileStudyMode('list');
     },
     [loadRepoData, repos, performSync]
@@ -500,7 +524,7 @@ useEffect(() => {
         setPrefs((p) => ({ ...p, activeRepoId: result.repo.id }));
         await loadRepoData(result.repo.id);
         showToast(`Connected ${result.repo.owner}/${result.repo.repo} (${result.totalFiles} docs cached offline).`);
-        setActiveTab('study');
+        navigateTab('study');
         setMobileStudyMode('list');
       } finally {
         setIsSyncing(false);
@@ -565,8 +589,8 @@ useEffect(() => {
     <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <TopNav
         activeTab={activeTab}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
+       onSelectTab={(tab) => {
+          navigateTab(tab);
           if (tab === 'study') setMobileStudyMode('reader');
         }}
         isSyncing={isSyncing}
@@ -574,9 +598,9 @@ useEffect(() => {
           if (activeRepo) performSync(activeRepo, false, false);
         }}
         mobileTitle={mobileTitle}
-        showMobileBack={activeTab === 'study'}
+        showMobileBack={activeTab !== 'home'}
         onMobileBack={() => {
-          if (mobileStudyMode === 'reader') {
+          if (activeTab === 'study' && mobileStudyMode === 'reader') {
             setMobileStudyMode('list');
           } else {
             setActiveTab('home');
@@ -606,7 +630,7 @@ useEffect(() => {
             }
             onOpenModule={(doc, subjSlug) => handleSelectDoc(doc, subjSlug)}
             onOpenSubjectSwitcher={() => setSubjectSheetOpen(true)}
-            onOpenGitHubSync={() => setActiveTab('sync')}
+            onOpenGitHubSync={() => navigateTab('sync')}
           />
         )}
 
@@ -624,7 +648,7 @@ useEffect(() => {
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setActiveTab('sync')}
+                   onClick={() => navigateTab('sync')}
                     className="font-semibold text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap cursor-pointer"
                   >
                     Connect GitHub Repo
@@ -730,7 +754,7 @@ useEffect(() => {
             onUpdateInterval={handleUpdateInterval}
             onUpdateToken={handleUpdateToken}
             onDeleteRepo={handleDeleteRepo}
-            onOpenApkView={() => setActiveTab('apk')}
+            onOpenApkView={() => navigateTab('apk')}
           />
         )}
 
@@ -753,7 +777,7 @@ useEffect(() => {
       <MobileBottomNav
         activeTab={activeTab}
         onSelectTab={(tab) => {
-          setActiveTab(tab);
+          navigateTab(tab);
           if (tab === 'study') setMobileStudyMode('list');
         }}
         onOpenSubjectSwitcher={() => setSubjectSheetOpen(true)}
